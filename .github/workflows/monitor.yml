@@ -2,9 +2,17 @@ name: UzRailPass Ticket Monitor
 
 on:
   workflow_dispatch:
+    inputs:
+      duration_seconds:
+        description: 'Run duration in seconds (0 = single check)'
+        required: false
+        default: '60'
   schedule:
-    # Private repo fits safely within GitHub's 2,000 free monthly minutes at 10-min intervals.
-    - cron: '*/10 * * * *'
+    # Public repo has unlimited free Linux minutes; run a 4-minute loop every 5 minutes.
+    - cron: '*/5 * * * *'
+
+permissions:
+  contents: read
 
 concurrency:
   group: uzrailpass-monitor
@@ -13,7 +21,7 @@ concurrency:
 jobs:
   check-tickets:
     runs-on: ubuntu-latest
-    timeout-minutes: 3
+    timeout-minutes: 6
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -35,4 +43,15 @@ jobs:
           FROM_STATION: 'TOSHKENT'
           TO_STATION: 'URGENCH'
           ALLOWED_CLASSES: 'Plaskartli,Kupe'
-        run: python monitor.py --once
+          CHECK_INTERVAL_SECONDS: '45'
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            DUR="${{ inputs.duration_seconds || '60' }}"
+            if [ "$DUR" -le 0 ] 2>/dev/null; then
+              python monitor.py --once
+            else
+              python monitor.py --duration-seconds "$DUR"
+            fi
+          else
+            python monitor.py --duration-seconds 240
+          fi
