@@ -1,0 +1,38 @@
+name: UzRailPass Ticket Monitor
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Private repo fits safely within GitHub's 2,000 free monthly minutes at 10-min intervals.
+    - cron: '*/10 * * * *'
+
+concurrency:
+  group: uzrailpass-monitor
+  cancel-in-progress: false
+
+jobs:
+  check-tickets:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Check ticket availability
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TARGET_DATE: '2026-12-27'
+          FROM_STATION: 'TOSHKENT'
+          TO_STATION: 'URGENCH'
+          ALLOWED_CLASSES: 'Plaskartli,Kupe'
+        run: python monitor.py --once

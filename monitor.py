@@ -1,0 +1,280 @@
+"""Continuous monitor that alerts via Telegram when matching train seats appear."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import random
+import sys
+import time
+from datetime import datetime
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
+
+from checker import CarAvailability, CheckBlockedError, TRAINS_PAGE_URL, TrainSummary, UzRailPassChecker
+from config import MonitorConfig, load_config
+from telegram_client import escape_html, send_telegram_message
+
+# Configure UTF-8 stdout on Windows so Cyrillic/Uzbek train data prints cleanly.
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
+logger = logging.getLogger("uzrailpass_monitor")
+
+REMINDER_COOLDOWN_SECONDS = 600
+
+
+def setup_logging(log_file: Path) -> None:
+    """Configure console and rotating file logging."""
+    logger.setLevel(logging.INFO)
+    if logger.handlers:
+        return
+    fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s")
+
+    file_handler = RotatingFileHandler(
+        log_file, maxBytes=1_000_000, backupCount=3, encoding="utf-8"
+    )
+    file_handler.setFormatter(fmt)
+
+    stream_handler = logging.StreamHandler(sys.stdout)
+    stream_handler.setFormatter(fmt)
+
+    logger.addHandler(file_handler)
+    logger.addHandler(stream_handler)
+
+
+def format_uzs(amount: int | None) -> str:
+    """Format an integer UZS tariff with thin spaces."""
+    if amount is None:
+        return "narx ko'rsatilmagan"
+    return f"{amount:,}".replace(",", " ") + " so'm"
+
+
+def filter_matching_trains(
+    trains: list[TrainSummary],
+    allowed_classes: tuple[str, ...],
+    min_seats: int,
+) -> list[tuple[TrainSummary, list[CarAvailability]]]:
+    """Return trains that have at least min_seats in any allowed wagon class."""
+    matches: list[tuple[TrainSummary, list[CarAvailability]]] = []
+    for train in trains:
+        matching_cars = [
+            car
+            for car in train.cars
+            if car.class_key in allowed_classes and car.free_seats >= min_seats
+        ]
+        if matching_cars:
+            matches.append((train, matching_cars))
+    return matches
+
+
+def build_signature(matches: list[tuple[TrainSummary, list[CarAvailability]]]) -> str:
+    """Create a deterministic state signature for deduplicating identical alerts."""
+    parts: list[str] = []
+    for train, cars in matches:
+        car_parts = ",".join(f"{c.class_key}:{c.free_seats}" for c in cars)
+        parts.append(f"{train.number}({car_parts})")
+    return "|".join(parts)
+
+
+def format_alert_message(
+    config: MonitorConfig,
+    matches: list[tuple[TrainSummary, list[CarAvailability]]],
+) -> str:
+    """Format an HTML Telegram notification for matching available tickets."""
+    lines = [
+        "🚆 <b>CHIPTA CHIQDI!</b>",
+        f"📍 <b>Yo'nalish:</b> {escape_html(config.from_station_name)} → {escape_html(config.to_station_name)}",
+        f"📅 <b>Sana:</b> {escape_html(config.target_date)}",
+        "",
+    ]
+    for train, cars in matches:
+        lines.append(
+            f"<b>{escape_html(train.number)} ({escape_html(train.train_type)})</b> — {escape_html(train.brand)}"
+        )
+        lines.append(
+            f"🕒 {escape_html(train.departure_date)} → {escape_html(train.arrival_date)} ({escape_html(train.time_on_way)})"
+        )
+        lines.append(
+            f"🛤 {escape_html(train.origin_from)} → {escape_html(train.origin_to)}"
+        )
+        for car in cars:
+            detail_bits: list[str] = []
+            if car.down_seats:
+                detail_bits.append(f"pastki: {car.down_seats}")
+            if car.up_seats:
+                detail_bits.append(f"yuqori: {car.up_seats}")
+            side_total = car.lateral_down + car.lateral_up
+            if side_total:
+                detail_bits.append(f"yon: {side_total}")
+            detail_str = f" ({', '.join(detail_bits)})" if detail_bits else ""
+            lines.append(
+                f"  • <b>{escape_html(car.class_label)}:</b> <b>{car.free_seats} ta joy</b>{detail_str} — {format_uzs(car.tariff_uzs)}"
+            )
+        lines.append("")
+
+    lines.append(f"👉 <a href=\"{TRAINS_PAGE_URL}\">Hozir ochib band qilish</a>")
+    return "\n".join(lines)
+
+
+def load_state(path: Path) -> dict[str, object]:
+    """Load persisted alert state from disk."""
+    if not path.exists():
+        return {}
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def save_state(path: Path, state: dict[str, object]) -> None:
+    """Persist alert state to disk."""
+    path.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def run_once(
+    checker: UzRailPassChecker,
+    config: MonitorConfig,
+    target_date: str,
+    dry_run: bool = False,
+) -> int:
+    """Run a single check cycle. Returns number of matching trains."""
+    trains = checker.fetch_trains(
+        target_date=target_date,
+        dep_code=config.from_station_code,
+        arv_code=config.to_station_code,
+    )
+    matches = filter_matching_trains(trains, config.allowed_classes, config.min_seats)
+    summary = ", ".join(
+        f"{t.number}:[{','.join(f'{c.class_label}={c.free_seats}' for c in t.cars) or '0'}]"
+        for t in trains
+    )
+    logger.info("Checked %s (%d trains): %s", target_date, len(trains), summary)
+
+    if not matches:
+        return 0
+
+    msg = format_alert_message(config, matches)
+    if dry_run:
+        logger.info("DRY RUN alert message:\n%s", msg)
+        return len(matches)
+
+    state = load_state(config.state_file)
+    sig = build_signature(matches)
+    now_ts = time.time()
+    last_sig = state.get("last_signature")
+    last_sent = float(state.get("last_alert_ts") or 0)
+
+    if sig != last_sig or (now_ts - last_sent) >= REMINDER_COOLDOWN_SECONDS:
+        sent = send_telegram_message(config.bot_token, config.chat_id, msg)
+        if sent:
+            state["last_signature"] = sig
+            state["last_alert_ts"] = now_ts
+            state["last_alert_iso"] = datetime.now().isoformat(timespec="seconds")
+            save_state(config.state_file, state)
+            logger.info("Telegram alert sent for %s", sig)
+    else:
+        logger.info("Matching seats unchanged (%s); skipping duplicate alert.", sig)
+
+    return len(matches)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="UzRailPass ticket monitor")
+    parser.add_argument("--once", action="store_true", help="Check once and exit")
+    parser.add_argument(
+        "--duration-seconds",
+        type=int,
+        default=0,
+        help="Run checks repeatedly for up to N seconds and exit cleanly (0 = run forever)",
+    )
+    parser.add_argument("--date", help="Override target YYYY-MM-DD date")
+    parser.add_argument("--dry-run", action="store_true", help="Do not send Telegram messages")
+    args = parser.parse_args()
+
+    config = load_config()
+    target_date = args.date or config.target_date
+    setup_logging(config.log_file)
+
+    if args.date and args.date != config.target_date:
+        # Keep display date aligned with override during tests.
+        config = MonitorConfig(
+            **{**config.__dict__, "target_date": target_date}
+        )
+
+    checker = UzRailPassChecker()
+    consecutive_errors = 0
+    blocked_notified = False
+
+    try:
+        if args.once:
+            run_once(checker, config, target_date, dry_run=args.dry_run)
+            return 0
+
+        logger.info(
+            "Starting monitor: %s -> %s on %s (classes=%s, interval=%ss, duration=%ss)",
+            config.from_station_name,
+            config.to_station_name,
+            target_date,
+            ",".join(config.allowed_classes),
+            config.check_interval_seconds,
+            args.duration_seconds,
+        )
+        if args.duration_seconds == 0 and not args.dry_run:
+            send_telegram_message(
+                config.bot_token,
+                config.chat_id,
+                (
+                    "🔎 <b>Kuzatuv ishga tushdi!</b>\n"
+                    f"📍 {escape_html(config.from_station_name)} → {escape_html(config.to_station_name)}\n"
+                    f"📅 Sana: <b>{escape_html(target_date)}</b>\n"
+                    f"🚃 Vagon: <b>Plaskartli / Kupe</b>\n"
+                    f"⏱ Oraliq: ~{config.check_interval_seconds} soniya\n\n"
+                    "Kimdir chipta qaytargan zahoti shu yerga xabar yuboraman."
+                ),
+            )
+
+        started_at = time.monotonic()
+        while True:
+            try:
+                run_once(checker, config, target_date, dry_run=args.dry_run)
+                consecutive_errors = 0
+                blocked_notified = False
+            except CheckBlockedError as exc:
+                logger.error("Monitor paused due to site block/CAPTCHA: %s", exc)
+                if not blocked_notified and not args.dry_run:
+                    send_telegram_message(
+                        config.bot_token,
+                        config.chat_id,
+                        f"⚠️ <b>Kuzatuv to'xtatildi:</b> sayt cheklovi yoki CAPTCHA chiqdi ({escape_html(str(exc))}).",
+                    )
+                    blocked_notified = True
+                return 2
+            except Exception as exc:
+                consecutive_errors += 1
+                logger.warning("Check failed (%d): %s", consecutive_errors, exc)
+                checker.reset()
+                sleep_for = min(300, config.check_interval_seconds * consecutive_errors)
+            else:
+                sleep_for = config.check_interval_seconds + random.uniform(0, 10)
+
+            if args.duration_seconds > 0:
+                remaining = args.duration_seconds - (time.monotonic() - started_at)
+                if remaining <= 10:
+                    logger.info("Duration limit reached; exiting cleanly.")
+                    return 0
+                sleep_for = min(sleep_for, remaining)
+
+            time.sleep(sleep_for)
+    except KeyboardInterrupt:
+        logger.info("Monitor stopped by user.")
+        return 0
+    finally:
+        checker.close()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
