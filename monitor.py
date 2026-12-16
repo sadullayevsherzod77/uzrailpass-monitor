@@ -8,7 +8,7 @@ import logging
 import random
 import sys
 import time
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
@@ -135,13 +135,31 @@ def save_state(path: Path, state: dict[str, object]) -> None:
     path.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
+def format_status_message(
+    config: MonitorConfig,
+    target_date: str,
+    train_count: int,
+    summary: str,
+) -> str:
+    """Format a concise Uzbek hourly/manual status check message in Tashkent time."""
+    tz_uz = timezone(timedelta(hours=5))
+    now_uz = datetime.now(tz_uz).strftime("%H:%M")
+    return (
+        f"ℹ️ <b>Kuzatuv faol ({now_uz} Toshkent vaqti)</b>\n"
+        f"📍 {escape_html(config.from_station_name)} → {escape_html(config.to_station_name)}\n"
+        f"📅 Sana: <b>{escape_html(target_date)}</b>\n"
+        f"🚆 Tekshirildi ({train_count} ta poyezd): <code>{escape_html(summary)}</code>\n"
+        "Hozircha Plaskartli/Kupe joyi yo'q, kuzatish davom etmoqda."
+    )
+
+
 def run_once(
     checker: UzRailPassChecker,
     config: MonitorConfig,
     target_date: str,
     dry_run: bool = False,
-) -> int:
-    """Run a single check cycle. Returns number of matching trains."""
+) -> tuple[int, str]:
+    """Run a single check cycle. Returns (matching_train_count, summary_text)."""
     trains = checker.fetch_trains(
         target_date=target_date,
         dep_code=config.from_station_code,
@@ -155,12 +173,12 @@ def run_once(
     logger.info("Checked %s (%d trains): %s", target_date, len(trains), summary)
 
     if not matches:
-        return 0
+        return (0, summary)
 
     msg = format_alert_message(config, matches)
     if dry_run:
         logger.info("DRY RUN alert message:\n%s", msg)
-        return len(matches)
+        return (len(matches), summary)
 
     state = load_state(config.state_file)
     sig = build_signature(matches)
@@ -179,7 +197,7 @@ def run_once(
     else:
         logger.info("Matching seats unchanged (%s); skipping duplicate alert.", sig)
 
-    return len(matches)
+    return (len(matches), summary)
 
 
 def main() -> int:
@@ -193,6 +211,11 @@ def main() -> int:
     )
     parser.add_argument("--date", help="Override target YYYY-MM-DD date")
     parser.add_argument("--dry-run", action="store_true", help="Do not send Telegram messages")
+    parser.add_argument(
+        "--notify-status",
+        action="store_true",
+        help="Send one status message on the first check even if 0 seats are found",
+    )
     args = parser.parse_args()
 
     config = load_config()
@@ -208,10 +231,23 @@ def main() -> int:
     checker = UzRailPassChecker()
     consecutive_errors = 0
     blocked_notified = False
+    status_notified = False
+
+    def maybe_send_status(match_count: int, summary: str) -> None:
+        nonlocal status_notified
+        if status_notified or not args.notify_status or args.dry_run:
+            return
+        if match_count == 0:
+            train_count = len([s for s in summary.split(", ") if s]) if summary else 0
+            msg = format_status_message(config, target_date, train_count, summary)
+            if send_telegram_message(config.bot_token, config.chat_id, msg):
+                logger.info("Telegram status heartbeat sent.")
+        status_notified = True
 
     try:
         if args.once:
-            run_once(checker, config, target_date, dry_run=args.dry_run)
+            match_count, summary = run_once(checker, config, target_date, dry_run=args.dry_run)
+            maybe_send_status(match_count, summary)
             return 0
 
         logger.info(
@@ -240,7 +276,8 @@ def main() -> int:
         started_at = time.monotonic()
         while True:
             try:
-                run_once(checker, config, target_date, dry_run=args.dry_run)
+                match_count, summary = run_once(checker, config, target_date, dry_run=args.dry_run)
+                maybe_send_status(match_count, summary)
                 consecutive_errors = 0
                 blocked_notified = False
             except CheckBlockedError as exc:

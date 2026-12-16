@@ -6,7 +6,7 @@ on:
       duration_seconds:
         description: 'Run duration in seconds (0 = single check)'
         required: false
-        default: '60'
+        default: '0'
   schedule:
     # Public repo has unlimited free Linux minutes; run a 4-minute loop every 5 minutes.
     - cron: '*/5 * * * *'
@@ -35,6 +35,17 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
+      - name: Compute hourly heartbeat key
+        id: meta
+        run: echo "hour_key=heartbeat-$(date -u +%Y-%m-%d-%H)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore hourly heartbeat marker
+        id: hb
+        uses: actions/cache/restore@v4
+        with:
+          path: .heartbeat_sent
+          key: ${{ steps.meta.outputs.hour_key }}
+
       - name: Check ticket availability
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
@@ -45,13 +56,26 @@ jobs:
           ALLOWED_CLASSES: 'Plaskartli,Kupe'
           CHECK_INTERVAL_SECONDS: '45'
         run: |
+          NOTIFY_FLAG=""
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] || [ "${{ steps.hb.outputs.cache-hit }}" != "true" ]; then
+            NOTIFY_FLAG="--notify-status"
+          fi
+
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            DUR="${{ inputs.duration_seconds || '60' }}"
+            DUR="${{ inputs.duration_seconds || '0' }}"
             if [ "$DUR" -le 0 ] 2>/dev/null; then
-              python monitor.py --once
+              python monitor.py --once $NOTIFY_FLAG
             else
-              python monitor.py --duration-seconds "$DUR"
+              python monitor.py --duration-seconds "$DUR" $NOTIFY_FLAG
             fi
           else
-            python monitor.py --duration-seconds 240
+            python monitor.py --duration-seconds 240 $NOTIFY_FLAG
           fi
+          date -u > .heartbeat_sent
+
+      - name: Save hourly heartbeat marker
+        if: success() && steps.hb.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .heartbeat_sent
+          key: ${{ steps.meta.outputs.hour_key }}
