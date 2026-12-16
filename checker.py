@@ -137,8 +137,8 @@ class UzRailPassChecker:
         driver.set_page_load_timeout(self._page_timeout)
         return driver
 
-    def _ensure_page_loaded(self) -> None:
-        """Launch Chrome if needed and load the trains page to initialize cookies/CSRF."""
+    def _load_trains_page_once(self) -> None:
+        """Load the trains page in the current browser session and validate it."""
         if self._driver is None:
             self._driver = self._create_driver()
         assert self._driver is not None
@@ -153,6 +153,21 @@ class UzRailPassChecker:
         lowered = body_text.lower()
         if "captcha" in lowered or "verify you are human" in lowered:
             raise CheckBlockedError("CAPTCHA or anti-bot verification detected on page")
+
+    def _ensure_page_loaded(self) -> None:
+        """Load the trains page with one immediate retry on transient browser/network errors."""
+        for attempt in range(2):
+            try:
+                self._load_trains_page_once()
+                return
+            except CheckBlockedError:
+                raise
+            except WebDriverException as exc:
+                if attempt == 1:
+                    raise
+                logger.warning("Initial page load failed (%s); retrying in 3s...", exc)
+                self.reset()
+                time.sleep(3)
 
     def _query_in_page(
         self, target_date: str, dep_code: str, arv_code: str

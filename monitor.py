@@ -244,11 +244,35 @@ def main() -> int:
                 logger.info("Telegram status heartbeat sent.")
         status_notified = True
 
+    def notify_blocked(exc: CheckBlockedError) -> None:
+        logger.error("Monitor paused due to site block/CAPTCHA: %s", exc)
+        if not blocked_notified and not args.dry_run:
+            send_telegram_message(
+                config.bot_token,
+                config.chat_id,
+                f"⚠️ <b>Kuzatuv to'xtatildi:</b> sayt cheklovi yoki CAPTCHA chiqdi ({escape_html(str(exc))}).",
+            )
+
     try:
         if args.once:
-            match_count, summary = run_once(checker, config, target_date, dry_run=args.dry_run)
-            maybe_send_status(match_count, summary)
-            return 0
+            for attempt in range(2):
+                try:
+                    match_count, summary = run_once(
+                        checker, config, target_date, dry_run=args.dry_run
+                    )
+                    maybe_send_status(match_count, summary)
+                    return 0
+                except CheckBlockedError as exc:
+                    notify_blocked(exc)
+                    return 2
+                except Exception as exc:
+                    logger.warning("Single check attempt %d failed: %s", attempt + 1, exc)
+                    checker.reset()
+                    if attempt == 0:
+                        time.sleep(3)
+                        continue
+                    logger.error("Single check failed after retry: %s", exc)
+                    return 1
 
         logger.info(
             "Starting monitor: %s -> %s on %s (classes=%s, interval=%ss, duration=%ss)",
@@ -274,33 +298,35 @@ def main() -> int:
             )
 
         started_at = time.monotonic()
+        successful_checks = 0
         while True:
             try:
                 match_count, summary = run_once(checker, config, target_date, dry_run=args.dry_run)
                 maybe_send_status(match_count, summary)
+                successful_checks += 1
                 consecutive_errors = 0
                 blocked_notified = False
             except CheckBlockedError as exc:
-                logger.error("Monitor paused due to site block/CAPTCHA: %s", exc)
-                if not blocked_notified and not args.dry_run:
-                    send_telegram_message(
-                        config.bot_token,
-                        config.chat_id,
-                        f"⚠️ <b>Kuzatuv to'xtatildi:</b> sayt cheklovi yoki CAPTCHA chiqdi ({escape_html(str(exc))}).",
-                    )
-                    blocked_notified = True
+                notify_blocked(exc)
+                blocked_notified = True
                 return 2
             except Exception as exc:
                 consecutive_errors += 1
                 logger.warning("Check failed (%d): %s", consecutive_errors, exc)
                 checker.reset()
-                sleep_for = min(300, config.check_interval_seconds * consecutive_errors)
+                if args.duration_seconds > 0:
+                    sleep_for = min(15, 5 * consecutive_errors)
+                else:
+                    sleep_for = min(300, config.check_interval_seconds * consecutive_errors)
             else:
                 sleep_for = config.check_interval_seconds + random.uniform(0, 10)
 
             if args.duration_seconds > 0:
                 remaining = args.duration_seconds - (time.monotonic() - started_at)
                 if remaining <= 10:
+                    if successful_checks == 0:
+                        logger.error("Duration limit reached with 0 successful checks.")
+                        return 1
                     logger.info("Duration limit reached; exiting cleanly.")
                     return 0
                 sleep_for = min(sleep_for, remaining)

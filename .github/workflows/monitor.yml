@@ -35,6 +35,9 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
+      - name: Run unit tests
+        run: python -m unittest discover -s tests
+
       - name: Compute hourly heartbeat key
         id: meta
         run: echo "hour_key=heartbeat-$(date -u +%Y-%m-%d-%H)" >> "$GITHUB_OUTPUT"
@@ -46,7 +49,28 @@ jobs:
           path: .heartbeat_sent
           key: ${{ steps.meta.outputs.hour_key }}
 
+      - name: Restore consecutive failure count
+        id: fail_restore
+        uses: actions/cache/restore@v4
+        with:
+          path: .fail_count
+          key: fail-streak-${{ github.run_id }}
+          restore-keys: |
+            fail-streak-
+
+      - name: Read previous failure count
+        id: fail_prev
+        run: |
+          if [ -f .fail_count ]; then
+            PREV=$(tr -dc '0-9' < .fail_count)
+          else
+            PREV=0
+          fi
+          [ -z "$PREV" ] && PREV=0
+          echo "prev=$PREV" >> "$GITHUB_OUTPUT"
+
       - name: Check ticket availability
+        id: check
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
@@ -79,3 +103,43 @@ jobs:
         with:
           path: .heartbeat_sent
           key: ${{ steps.meta.outputs.hour_key }}
+
+      - name: Reset failure streak after recovery
+        if: success() && steps.fail_prev.outputs.prev != '0'
+        run: echo "0" > .fail_count
+
+      - name: Save reset failure streak
+        if: success() && steps.fail_prev.outputs.prev != '0'
+        uses: actions/cache/save@v4
+        with:
+          path: .fail_count
+          key: fail-streak-${{ github.run_id }}
+
+      - name: Record failure and alert Telegram on 3+ consecutive failures
+        if: failure()
+        id: fail_update
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          RUN_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          PREV="${{ steps.fail_prev.outputs.prev }}"
+          [ -z "$PREV" ] && PREV=0
+          NEXT=$((PREV + 1))
+          echo "$NEXT" > .fail_count
+          echo "Consecutive failures: $NEXT"
+          if [ $((NEXT % 3)) -eq 0 ]; then
+            MSG=$(printf '⚠️ <b>UzRailPass kuzatuvida xato chiqdi!</b>\nKetma-ket <b>%s</b> marta tekshiruv muvaffaqiyatsiz tugadi.\n\n📱 Telefondan ko'\''rish va qayta yoqish:\n%s' "$NEXT" "$RUN_URL")
+            curl -fsS -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+              -d "chat_id=${TELEGRAM_CHAT_ID}" \
+              -d "parse_mode=HTML" \
+              -d "disable_web_page_preview=true" \
+              --data-urlencode "text=${MSG}" || true
+          fi
+
+      - name: Save incremented failure streak
+        if: failure()
+        uses: actions/cache/save@v4
+        with:
+          path: .fail_count
+          key: fail-streak-${{ github.run_id }}

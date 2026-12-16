@@ -1,0 +1,95 @@
+"""Unit tests for monitor and checker retry/failure handling."""
+
+from __future__ import annotations
+
+import sys
+import unittest
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+from selenium.common.exceptions import WebDriverException
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import checker as checker_mod  # noqa: E402
+import monitor as monitor_mod  # noqa: E402
+
+
+class CheckerRetryTests(unittest.TestCase):
+    def test_ensure_page_loaded_retries_once_on_webdriver_error(self) -> None:
+        chk = checker_mod.UzRailPassChecker()
+        with patch.object(
+            chk, "_load_trains_page_once", side_effect=[WebDriverException("timeout"), None]
+        ) as load_mock, patch.object(chk, "reset") as reset_mock, patch("checker.time.sleep"):
+            chk._ensure_page_loaded()
+        self.assertEqual(load_mock.call_count, 2)
+        reset_mock.assert_called_once()
+
+    def test_ensure_page_loaded_does_not_retry_block_error(self) -> None:
+        chk = checker_mod.UzRailPassChecker()
+        with patch.object(
+            chk, "_load_trains_page_once", side_effect=checker_mod.CheckBlockedError("captcha")
+        ) as load_mock:
+            with self.assertRaises(checker_mod.CheckBlockedError):
+                chk._ensure_page_loaded()
+        self.assertEqual(load_mock.call_count, 1)
+
+
+class MonitorResilienceTests(unittest.TestCase):
+    def _env(self) -> dict[str, str]:
+        return {
+            "TELEGRAM_BOT_TOKEN": "test-token",
+            "TELEGRAM_CHAT_ID": "12345",
+            "TARGET_DATE": "2026-12-27",
+        }
+
+    def test_once_retries_transient_error_and_succeeds(self) -> None:
+        fake_checker = MagicMock()
+        with patch.dict("os.environ", self._env(), clear=False), patch.object(
+            sys, "argv", ["monitor.py", "--once", "--dry-run"]
+        ), patch.object(
+            monitor_mod, "UzRailPassChecker", return_value=fake_checker
+        ), patch.object(
+            monitor_mod,
+            "run_once",
+            side_effect=[RuntimeError("net glitch"), (0, "124Ф:[0]")],
+        ) as run_mock, patch("monitor.time.sleep"):
+            code = monitor_mod.main()
+        self.assertEqual(code, 0)
+        self.assertEqual(run_mock.call_count, 2)
+        fake_checker.reset.assert_called_once()
+
+    def test_once_returns_2_and_alerts_on_block(self) -> None:
+        fake_checker = MagicMock()
+        with patch.dict("os.environ", self._env(), clear=False), patch.object(
+            sys, "argv", ["monitor.py", "--once"]
+        ), patch.object(
+            monitor_mod, "UzRailPassChecker", return_value=fake_checker
+        ), patch.object(
+            monitor_mod,
+            "run_once",
+            side_effect=checker_mod.CheckBlockedError("403"),
+        ), patch.object(
+            monitor_mod, "send_telegram_message", return_value=True
+        ) as tg_mock:
+            code = monitor_mod.main()
+        self.assertEqual(code, 2)
+        tg_mock.assert_called_once()
+
+    def test_duration_exits_1_when_all_checks_fail(self) -> None:
+        fake_checker = MagicMock()
+        with patch.dict("os.environ", self._env(), clear=False), patch.object(
+            sys, "argv", ["monitor.py", "--duration-seconds", "30", "--dry-run"]
+        ), patch.object(
+            monitor_mod, "UzRailPassChecker", return_value=fake_checker
+        ), patch.object(
+            monitor_mod, "run_once", side_effect=RuntimeError("always down")
+        ), patch(
+            "monitor.time.monotonic", side_effect=[0.0, 25.0]
+        ), patch("monitor.time.sleep"):
+            code = monitor_mod.main()
+        self.assertEqual(code, 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
