@@ -8,8 +8,8 @@ on:
         required: false
         default: '0'
   schedule:
-    # Public repo has unlimited free Linux minutes; run a 4-minute loop every 5 minutes.
-    - cron: '*/5 * * * *'
+    # Offset from the top of the hour to reduce GitHub scheduler congestion.
+    - cron: '2-59/5 * * * *'
 
 permissions:
   contents: read
