@@ -38,6 +38,11 @@ jobs:
       - name: Run unit tests
         run: python -m unittest discover -s tests
 
+      - name: Check site reachability from runner
+        run: |
+          curl -sS -D - -o /dev/null --max-time 15 -w "CSRF_HTTP=%{http_code} TIME=%{time_total}s\n" https://eticket.uzrailpass.uz/api/v1/csrf-token || echo "CSRF_CURL_FAILED"
+          curl -sS -o /dev/null --max-time 15 -w "PAGE_HTTP=%{http_code} TIME=%{time_total}s\n" https://eticket.uzrailpass.uz/uz/pages/trains-page || echo "PAGE_CURL_FAILED"
+
       - name: Compute hourly heartbeat key
         id: meta
         run: echo "hour_key=heartbeat-$(date -u +%Y-%m-%d-%H)" >> "$GITHUB_OUTPUT"
