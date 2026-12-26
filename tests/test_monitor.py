@@ -105,6 +105,47 @@ class MonitorResilienceTests(unittest.TestCase):
             code = monitor_mod.main()
         self.assertEqual(code, 0)
 
+    def test_exit_on_seats_triggers_clean_exit_and_writes_match_file(self) -> None:
+        fake_checker = MagicMock()
+        fake_checker.fetch_trains.return_value = [
+            checker_mod.TrainSummary(
+                number="058З",
+                train_type="TY",
+                brand="Yo'lovchi",
+                departure_date="27.12.2026 21:45",
+                arrival_date="28.12.2026 11:20",
+                time_on_way="13:35",
+                origin_from="Toshkent janubiy",
+                origin_to="Shovot",
+                cars=(
+                    checker_mod.CarAvailability(
+                        class_key="plaskartli",
+                        class_label="Plaskartli",
+                        raw_type="Плацкартный",
+                        free_seats=2,
+                        down_seats=1,
+                        up_seats=1,
+                        lateral_down=0,
+                        lateral_up=0,
+                        tariff_uzs=245140,
+                    ),
+                ),
+            )
+        ]
+        match_path = Path(__file__).resolve().parents[1] / "match_found.json"
+        if match_path.exists():
+            match_path.unlink()
+        try:
+            with patch.dict("os.environ", self._env(), clear=False), patch.object(
+                sys, "argv", ["monitor.py", "--dry-run", "--exit-on-seats", "2"]
+            ), patch.object(monitor_mod, "UzRailPassChecker", return_value=fake_checker):
+                code = monitor_mod.main()
+            self.assertEqual(code, 0)
+            self.assertTrue(match_path.exists())
+        finally:
+            if match_path.exists():
+                match_path.unlink()
+
 
 if __name__ == "__main__":
     unittest.main()

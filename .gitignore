@@ -7,3 +7,4 @@ __pycache__/
 chrome_profile/
 .heartbeat_sent
 .fail_count
+match_found.json

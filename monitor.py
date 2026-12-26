@@ -154,11 +154,46 @@ def format_status_message(
     )
 
 
+def write_match_report(
+    path: Path,
+    target_date: str,
+    matches: list[tuple[TrainSummary, list[CarAvailability]]],
+) -> None:
+    """Persist structured match details for downstream booking automation."""
+    payload = {
+        "target_date": target_date,
+        "found_at": datetime.now(timezone(timedelta(hours=5))).isoformat(timespec="seconds"),
+        "trains": [
+            {
+                "number": t.number,
+                "brand": t.brand,
+                "departure": t.departure_date,
+                "arrival": t.arrival_date,
+                "cars": [
+                    {
+                        "class_key": c.class_key,
+                        "class_label": c.class_label,
+                        "free_seats": c.free_seats,
+                        "down_seats": c.down_seats,
+                        "up_seats": c.up_seats,
+                        "tariff_uzs": c.tariff_uzs,
+                    }
+                    for c in cars
+                ],
+            }
+            for t, cars in matches
+        ],
+    }
+    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
 def run_once(
     checker: UzRailPassChecker,
     config: MonitorConfig,
     target_date: str,
     dry_run: bool = False,
+    exit_seats: int = 0,
+    match_file: Path | None = None,
 ) -> tuple[int, str]:
     """Run a single check cycle. Returns (matching_train_count, summary_text)."""
     trains = checker.fetch_trains(
@@ -175,6 +210,15 @@ def run_once(
 
     if not matches:
         return (0, summary)
+
+    if exit_seats > 0 and match_file is not None:
+        qualifying = [
+            (t, cars)
+            for t, cars in matches
+            if sum(c.free_seats for c in cars) >= exit_seats
+        ]
+        if qualifying:
+            write_match_report(match_file, target_date, qualifying)
 
     msg = format_alert_message(config, matches)
     if dry_run:
@@ -217,6 +261,12 @@ def main() -> int:
         action="store_true",
         help="Send one status message on the first check even if 0 seats are found",
     )
+    parser.add_argument(
+        "--exit-on-seats",
+        type=int,
+        default=0,
+        help="Exit 0 after alerting when a train has at least N matching seats (0 = keep running)",
+    )
     args = parser.parse_args()
 
     config = load_config()
@@ -235,6 +285,9 @@ def main() -> int:
     status_notified = False
     started_at = time.monotonic()
     last_heartbeat_at = started_at
+    match_file = config.state_file.with_name("match_found.json")
+    if args.exit_on_seats > 0 and match_file.exists():
+        match_file.unlink()
 
     def maybe_send_status(match_count: int, summary: str) -> None:
         nonlocal status_notified, last_heartbeat_at
@@ -303,7 +356,12 @@ def main() -> int:
                     f"📅 Sana: <b>{escape_html(target_date)}</b>\n"
                     f"🚃 Vagon: <b>Plaskartli / Kupe</b>\n"
                     f"⏱ Oraliq: ~{config.check_interval_seconds} soniya\n\n"
-                    "Kimdir chipta qaytargan zahoti shu yerga xabar yuboraman."
+                    "Joy chiqqan zahoti Telegram'ga xabar yuboraman"
+                    + (
+                        f" va {args.exit_on_seats}+ ta joyda avtomatik band qilishga o'taman."
+                        if args.exit_on_seats > 0
+                        else "."
+                    )
                 ),
             )
 
@@ -311,11 +369,26 @@ def main() -> int:
         tz_uz = timezone(timedelta(hours=5))
         while True:
             try:
-                match_count, summary = run_once(checker, config, target_date, dry_run=args.dry_run)
+                run_kwargs = {}
+                if args.exit_on_seats > 0:
+                    run_kwargs = {
+                        "exit_seats": args.exit_on_seats,
+                        "match_file": match_file,
+                    }
+                match_count, summary = run_once(
+                    checker, config, target_date, dry_run=args.dry_run, **run_kwargs
+                )
                 maybe_send_status(match_count, summary)
                 successful_checks += 1
                 consecutive_errors = 0
                 blocked_notified = False
+                if args.exit_on_seats > 0 and match_file.exists():
+                    logger.info(
+                        "Found >= %d seats (%s); exiting cleanly to trigger booking.",
+                        args.exit_on_seats,
+                        match_file.name,
+                    )
+                    return 0
                 if (
                     args.duration_seconds == 0
                     and not summary
