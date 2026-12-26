@@ -72,27 +72,31 @@ def filter_matching_trains(
     return matches
 
 
-def build_signature(matches: list[tuple[TrainSummary, list[CarAvailability]]]) -> str:
+def build_signature(
+    matches: list[tuple[str, str, TrainSummary, list[CarAvailability]]]
+) -> str:
     """Create a deterministic state signature for deduplicating identical alerts."""
     parts: list[str] = []
-    for train, cars in matches:
+    for _code, station_name, train, cars in matches:
         car_parts = ",".join(f"{c.class_key}:{c.free_seats}" for c in cars)
-        parts.append(f"{train.number}({car_parts})")
+        parts.append(f"{station_name}/{train.number}({car_parts})")
     return "|".join(parts)
 
 
 def format_alert_message(
     config: MonitorConfig,
-    matches: list[tuple[TrainSummary, list[CarAvailability]]],
+    matches: list[tuple[str, str, TrainSummary, list[CarAvailability]]],
 ) -> str:
     """Format an HTML Telegram notification for matching available tickets."""
     lines = [
         "🚆 <b>CHIPTA CHIQDI!</b>",
-        f"📍 <b>Yo'nalish:</b> {escape_html(config.from_station_name)} → {escape_html(config.to_station_name)}",
         f"📅 <b>Sana:</b> {escape_html(config.target_date)}",
         "",
     ]
-    for train, cars in matches:
+    for _code, station_name, train, cars in matches:
+        lines.append(
+            f"📍 <b>{escape_html(config.from_station_name)} → {escape_html(station_name)}</b>"
+        )
         lines.append(
             f"<b>{escape_html(train.number)} ({escape_html(train.train_type)})</b> — {escape_html(train.brand)}"
         )
@@ -145,11 +149,12 @@ def format_status_message(
     """Format a concise Uzbek hourly/manual status check message in Tashkent time."""
     tz_uz = timezone(timedelta(hours=5))
     now_uz = datetime.now(tz_uz).strftime("%H:%M")
+    dest_names = ", ".join(name for _, name in config.destinations)
     return (
         f"ℹ️ <b>Kuzatuv faol ({now_uz} Toshkent vaqti)</b>\n"
-        f"📍 {escape_html(config.from_station_name)} → {escape_html(config.to_station_name)}\n"
+        f"📍 {escape_html(config.from_station_name)} → {escape_html(dest_names)}\n"
         f"📅 Sana: <b>{escape_html(target_date)}</b>\n"
-        f"🚆 Tekshirildi ({train_count} ta poyezd): <code>{escape_html(summary)}</code>\n"
+        f"🚆 Tekshirildi ({train_count} ta natija): <code>{escape_html(summary)}</code>\n"
         "Hozircha Plaskartli/Kupe joyi yo'q, kuzatish davom etmoqda."
     )
 
@@ -157,14 +162,16 @@ def format_status_message(
 def write_match_report(
     path: Path,
     target_date: str,
-    matches: list[tuple[TrainSummary, list[CarAvailability]]],
+    matches: list[tuple[str, str, TrainSummary, list[CarAvailability]]],
 ) -> None:
     """Persist structured match details for downstream booking automation."""
     payload = {
         "target_date": target_date,
         "found_at": datetime.now(timezone(timedelta(hours=5))).isoformat(timespec="seconds"),
-        "trains": [
+        "matches": [
             {
+                "station_code": station_code,
+                "station_name": station_name,
                 "number": t.number,
                 "brand": t.brand,
                 "departure": t.departure_date,
@@ -181,7 +188,7 @@ def write_match_report(
                     for c in cars
                 ],
             }
-            for t, cars in matches
+            for station_code, station_name, t, cars in matches
         ],
     }
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -195,38 +202,49 @@ def run_once(
     exit_seats: int = 0,
     match_file: Path | None = None,
 ) -> tuple[int, str]:
-    """Run a single check cycle. Returns (matching_train_count, summary_text)."""
-    trains = checker.fetch_trains(
-        target_date=target_date,
-        dep_code=config.from_station_code,
-        arv_code=config.to_station_code,
-    )
-    matches = filter_matching_trains(trains, config.allowed_classes, config.min_seats)
-    summary = ", ".join(
-        f"{t.number}:[{','.join(f'{c.class_label}={c.free_seats}' for c in t.cars) or '0'}]"
-        for t in trains
-    )
-    logger.info("Checked %s (%d trains): %s", target_date, len(trains), summary)
+    """Run a single check cycle across all configured destination stations."""
+    all_matches: list[tuple[str, str, TrainSummary, list[CarAvailability]]] = []
+    station_summaries: list[str] = []
+    total_train_entries = 0
 
-    if not matches:
+    for dest_code, dest_name in config.destinations:
+        trains = checker.fetch_trains(
+            target_date=target_date,
+            dep_code=config.from_station_code,
+            arv_code=dest_code,
+        )
+        total_train_entries += len(trains)
+        matches = filter_matching_trains(trains, config.allowed_classes, config.min_seats)
+        for train, cars in matches:
+            all_matches.append((dest_code, dest_name, train, cars))
+        train_bits = ",".join(
+            f"{t.number}:{'/'.join(f'{c.class_label}={c.free_seats}' for c in t.cars) or '0'}"
+            for t in trains
+        )
+        station_summaries.append(f"{dest_name}[{train_bits or 'none'}]")
+
+    summary = " | ".join(station_summaries) if total_train_entries > 0 else ""
+    logger.info("Checked %s: %s", target_date, summary or "no trains")
+
+    if not all_matches:
         return (0, summary)
 
     if exit_seats > 0 and match_file is not None:
         qualifying = [
-            (t, cars)
-            for t, cars in matches
-            if sum(c.free_seats for c in cars) >= exit_seats
+            entry
+            for entry in all_matches
+            if sum(c.free_seats for c in entry[3]) >= exit_seats
         ]
         if qualifying:
             write_match_report(match_file, target_date, qualifying)
 
-    msg = format_alert_message(config, matches)
+    msg = format_alert_message(config, all_matches)
     if dry_run:
         logger.info("DRY RUN alert message:\n%s", msg)
-        return (len(matches), summary)
+        return (len(all_matches), summary)
 
     state = load_state(config.state_file)
-    sig = build_signature(matches)
+    sig = build_signature(all_matches)
     now_ts = time.time()
     last_sig = state.get("last_signature")
     last_sent = float(state.get("last_alert_ts") or 0)
@@ -242,7 +260,7 @@ def run_once(
     else:
         logger.info("Matching seats unchanged (%s); skipping duplicate alert.", sig)
 
-    return (len(matches), summary)
+    return (len(all_matches), summary)
 
 
 def main() -> int:
@@ -340,19 +358,20 @@ def main() -> int:
         logger.info(
             "Starting monitor: %s -> %s on %s (classes=%s, interval=%ss, duration=%ss)",
             config.from_station_name,
-            config.to_station_name,
+            ",".join(name for _, name in config.destinations),
             target_date,
             ",".join(config.allowed_classes),
             config.check_interval_seconds,
             args.duration_seconds,
         )
         if args.duration_seconds == 0 and not args.dry_run:
+            dest_names = ", ".join(name for _, name in config.destinations)
             send_telegram_message(
                 config.bot_token,
                 config.chat_id,
                 (
                     "🔎 <b>Kuzatuv ishga tushdi!</b>\n"
-                    f"📍 {escape_html(config.from_station_name)} → {escape_html(config.to_station_name)}\n"
+                    f"📍 {escape_html(config.from_station_name)} → {escape_html(dest_names)}\n"
                     f"📅 Sana: <b>{escape_html(target_date)}</b>\n"
                     f"🚃 Vagon: <b>Plaskartli / Kupe</b>\n"
                     f"⏱ Oraliq: ~{config.check_interval_seconds} soniya\n\n"

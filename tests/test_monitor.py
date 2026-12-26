@@ -107,41 +107,50 @@ class MonitorResilienceTests(unittest.TestCase):
 
     def test_exit_on_seats_triggers_clean_exit_and_writes_match_file(self) -> None:
         fake_checker = MagicMock()
-        fake_checker.fetch_trains.return_value = [
-            checker_mod.TrainSummary(
-                number="058З",
-                train_type="TY",
-                brand="Yo'lovchi",
-                departure_date="27.12.2026 21:45",
-                arrival_date="28.12.2026 11:20",
-                time_on_way="13:35",
-                origin_from="Toshkent janubiy",
-                origin_to="Shovot",
-                cars=(
-                    checker_mod.CarAvailability(
-                        class_key="plaskartli",
-                        class_label="Plaskartli",
-                        raw_type="Плацкартный",
-                        free_seats=2,
-                        down_seats=1,
-                        up_seats=1,
-                        lateral_down=0,
-                        lateral_up=0,
-                        tariff_uzs=245140,
+        fake_checker.fetch_trains.side_effect = [
+            [],
+            [
+                checker_mod.TrainSummary(
+                    number="752Ж",
+                    train_type="В-СКОР",
+                    brand="Jaloliddin Manguberdi",
+                    departure_date="27.12.2026 06:55",
+                    arrival_date="27.12.2026 14:58",
+                    time_on_way="08:03",
+                    origin_from="Toshkent Shimoliy",
+                    origin_to="Xiva",
+                    cars=(
+                        checker_mod.CarAvailability(
+                            class_key="kupe",
+                            class_label="Kupe",
+                            raw_type="Купе",
+                            free_seats=1,
+                            down_seats=1,
+                            up_seats=0,
+                            lateral_down=0,
+                            lateral_up=0,
+                            tariff_uzs=348550,
+                        ),
                     ),
-                ),
-            )
+                )
+            ],
         ]
+        env = {
+            **self._env(),
+            "TO_STATIONS": "2900790:URGENCH,2900172:XIVA",
+        }
         match_path = Path(__file__).resolve().parents[1] / "match_found.json"
         if match_path.exists():
             match_path.unlink()
         try:
-            with patch.dict("os.environ", self._env(), clear=False), patch.object(
-                sys, "argv", ["monitor.py", "--dry-run", "--exit-on-seats", "2"]
+            with patch.dict("os.environ", env, clear=False), patch.object(
+                sys, "argv", ["monitor.py", "--dry-run", "--exit-on-seats", "1"]
             ), patch.object(monitor_mod, "UzRailPassChecker", return_value=fake_checker):
                 code = monitor_mod.main()
             self.assertEqual(code, 0)
             self.assertTrue(match_path.exists())
+            content = match_path.read_text(encoding="utf-8")
+            self.assertIn('"station_name": "XIVA"', content)
         finally:
             if match_path.exists():
                 match_path.unlink()
