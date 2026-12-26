@@ -90,6 +90,21 @@ class MonitorResilienceTests(unittest.TestCase):
             code = monitor_mod.main()
         self.assertEqual(code, 1)
 
+    def test_continuous_mode_stops_cleanly_after_target_date_passes(self) -> None:
+        fake_checker = MagicMock()
+        fake_now = MagicMock()
+        fake_now.strftime.return_value = "2026-12-28"
+        with patch.dict("os.environ", self._env(), clear=False), patch.object(
+            sys, "argv", ["monitor.py", "--dry-run"]
+        ), patch.object(
+            monitor_mod, "UzRailPassChecker", return_value=fake_checker
+        ), patch.object(
+            monitor_mod, "run_once", return_value=(0, "")
+        ), patch.object(monitor_mod, "datetime") as dt_mock:
+            dt_mock.now.return_value = fake_now
+            code = monitor_mod.main()
+        self.assertEqual(code, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

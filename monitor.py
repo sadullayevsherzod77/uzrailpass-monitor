@@ -24,7 +24,8 @@ if hasattr(sys.stderr, "reconfigure"):
 
 logger = logging.getLogger("uzrailpass_monitor")
 
-REMINDER_COOLDOWN_SECONDS = 600
+REMINDER_COOLDOWN_SECONDS = 120
+HOURLY_HEARTBEAT_SECONDS = 3600
 
 
 def setup_logging(log_file: Path) -> None:
@@ -232,10 +233,18 @@ def main() -> int:
     consecutive_errors = 0
     blocked_notified = False
     status_notified = False
+    started_at = time.monotonic()
+    last_heartbeat_at = started_at
 
     def maybe_send_status(match_count: int, summary: str) -> None:
-        nonlocal status_notified
-        if status_notified or not args.notify_status or args.dry_run:
+        nonlocal status_notified, last_heartbeat_at
+        now_mono = time.monotonic()
+        should_send_hourly = (
+            args.duration_seconds == 0
+            and (now_mono - last_heartbeat_at) >= HOURLY_HEARTBEAT_SECONDS
+        )
+        should_send_initial = not status_notified and args.notify_status
+        if args.dry_run or not (should_send_initial or should_send_hourly):
             return
         if match_count == 0:
             train_count = len([s for s in summary.split(", ") if s]) if summary else 0
@@ -243,6 +252,7 @@ def main() -> int:
             if send_telegram_message(config.bot_token, config.chat_id, msg):
                 logger.info("Telegram status heartbeat sent.")
         status_notified = True
+        last_heartbeat_at = now_mono
 
     def notify_blocked(exc: CheckBlockedError) -> None:
         logger.error("Monitor paused due to site block/CAPTCHA: %s", exc)
@@ -297,8 +307,8 @@ def main() -> int:
                 ),
             )
 
-        started_at = time.monotonic()
         successful_checks = 0
+        tz_uz = timezone(timedelta(hours=5))
         while True:
             try:
                 match_count, summary = run_once(checker, config, target_date, dry_run=args.dry_run)
@@ -306,6 +316,19 @@ def main() -> int:
                 successful_checks += 1
                 consecutive_errors = 0
                 blocked_notified = False
+                if (
+                    args.duration_seconds == 0
+                    and not summary
+                    and datetime.now(tz_uz).strftime("%Y-%m-%d") > target_date
+                ):
+                    logger.info("Target date %s has passed with no trains remaining; stopping.", target_date)
+                    if not args.dry_run:
+                        send_telegram_message(
+                            config.bot_token,
+                            config.chat_id,
+                            f"ℹ️ <b>{escape_html(target_date)}</b> sanasidagi barcha poyezdlar jo'nab ketdi, kuzatuv yakunlandi.",
+                        )
+                    return 0
             except CheckBlockedError as exc:
                 notify_blocked(exc)
                 blocked_notified = True
@@ -317,7 +340,7 @@ def main() -> int:
                 if args.duration_seconds > 0:
                     sleep_for = min(15, 5 * consecutive_errors)
                 else:
-                    sleep_for = min(300, config.check_interval_seconds * consecutive_errors)
+                    sleep_for = min(60, 10 * consecutive_errors)
             else:
                 sleep_for = config.check_interval_seconds + random.uniform(0, 10)
 
