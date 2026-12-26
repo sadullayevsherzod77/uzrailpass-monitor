@@ -155,6 +155,27 @@ class MonitorResilienceTests(unittest.TestCase):
             if match_path.exists():
                 match_path.unlink()
 
+    def test_periodic_status_report_uses_configured_interval(self) -> None:
+        fake_checker = MagicMock()
+        env = {**self._env(), "STATUS_REPORT_SECONDS": "120"}
+        with patch.dict("os.environ", env, clear=False), patch.object(
+            sys, "argv", ["monitor.py"]
+        ), patch.object(
+            monitor_mod, "UzRailPassChecker", return_value=fake_checker
+        ), patch.object(
+            monitor_mod,
+            "run_once",
+            side_effect=[(0, "URGENCH[124Ф:0]"), KeyboardInterrupt()],
+        ), patch.object(
+            monitor_mod, "send_telegram_message", return_value=True
+        ) as tg_mock, patch(
+            "monitor.time.monotonic", side_effect=[0.0, 125.0]
+        ), patch("monitor.time.sleep"):
+            code = monitor_mod.main()
+        self.assertEqual(code, 0)
+        # Startup message + periodic status report after 125s >= 120s.
+        self.assertEqual(tg_mock.call_count, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

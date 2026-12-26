@@ -151,10 +151,10 @@ def format_status_message(
     now_uz = datetime.now(tz_uz).strftime("%H:%M")
     dest_names = ", ".join(name for _, name in config.destinations)
     return (
-        f"ℹ️ <b>Kuzatuv faol ({now_uz} Toshkent vaqti)</b>\n"
+        f"ℹ️ <b>Hisobot ({now_uz} Toshkent vaqti)</b>\n"
         f"📍 {escape_html(config.from_station_name)} → {escape_html(dest_names)}\n"
         f"📅 Sana: <b>{escape_html(target_date)}</b>\n"
-        f"🚆 Tekshirildi ({train_count} ta natija): <code>{escape_html(summary)}</code>\n"
+        f"🚆 <code>{escape_html(summary)}</code>\n"
         "Hozircha Plaskartli/Kupe joyi yo'q, kuzatish davom etmoqda."
     )
 
@@ -310,15 +310,15 @@ def main() -> int:
     def maybe_send_status(match_count: int, summary: str) -> None:
         nonlocal status_notified, last_heartbeat_at
         now_mono = time.monotonic()
-        should_send_hourly = (
+        should_send_periodic = (
             args.duration_seconds == 0
-            and (now_mono - last_heartbeat_at) >= HOURLY_HEARTBEAT_SECONDS
+            and (now_mono - last_heartbeat_at) >= config.status_report_seconds
         )
         should_send_initial = not status_notified and args.notify_status
-        if args.dry_run or not (should_send_initial or should_send_hourly):
+        if args.dry_run or not (should_send_initial or should_send_periodic):
             return
         if match_count == 0:
-            train_count = len([s for s in summary.split(", ") if s]) if summary else 0
+            train_count = len([s for s in summary.split(" | ") if s]) if summary else 0
             msg = format_status_message(config, target_date, train_count, summary)
             if send_telegram_message(config.bot_token, config.chat_id, msg):
                 logger.info("Telegram status heartbeat sent.")
