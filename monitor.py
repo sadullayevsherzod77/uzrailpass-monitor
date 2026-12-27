@@ -285,6 +285,11 @@ def main() -> int:
         default=0,
         help="Exit 0 after alerting when a train has at least N matching seats (0 = keep running)",
     )
+    parser.add_argument(
+        "--quiet-start",
+        action="store_true",
+        help="Skip the startup Telegram message and only alert when seats are found",
+    )
     args = parser.parse_args()
 
     config = load_config()
@@ -312,6 +317,7 @@ def main() -> int:
         now_mono = time.monotonic()
         should_send_periodic = (
             args.duration_seconds == 0
+            and config.status_report_seconds > 0
             and (now_mono - last_heartbeat_at) >= config.status_report_seconds
         )
         should_send_initial = not status_notified and args.notify_status
@@ -364,7 +370,7 @@ def main() -> int:
             config.check_interval_seconds,
             args.duration_seconds,
         )
-        if args.duration_seconds == 0 and not args.dry_run:
+        if args.duration_seconds == 0 and not args.dry_run and not args.quiet_start:
             dest_names = ", ".join(name for _, name in config.destinations)
             send_telegram_message(
                 config.bot_token,

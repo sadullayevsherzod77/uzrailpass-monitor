@@ -176,6 +176,26 @@ class MonitorResilienceTests(unittest.TestCase):
         # Startup message + periodic status report after 125s >= 120s.
         self.assertEqual(tg_mock.call_count, 2)
 
+    def test_zero_status_report_seconds_disables_empty_reports(self) -> None:
+        fake_checker = MagicMock()
+        env = {**self._env(), "STATUS_REPORT_SECONDS": "0"}
+        with patch.dict("os.environ", env, clear=False), patch.object(
+            sys, "argv", ["monitor.py", "--quiet-start"]
+        ), patch.object(
+            monitor_mod, "UzRailPassChecker", return_value=fake_checker
+        ), patch.object(
+            monitor_mod,
+            "run_once",
+            side_effect=[(0, "URGENCH[058З:0]"), KeyboardInterrupt()],
+        ), patch.object(
+            monitor_mod, "send_telegram_message", return_value=True
+        ) as tg_mock, patch(
+            "monitor.time.monotonic", side_effect=[0.0, 5000.0]
+        ), patch("monitor.time.sleep"):
+            code = monitor_mod.main()
+        self.assertEqual(code, 0)
+        tg_mock.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

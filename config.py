@@ -79,7 +79,7 @@ def load_config(base_dir: Path | None = None) -> MonitorConfig:
         allowed_classes=allowed,
         min_seats=max(1, int(os.environ.get("MIN_SEATS", "1"))),
         check_interval_seconds=max(20, int(os.environ.get("CHECK_INTERVAL_SECONDS", "180"))),
-        status_report_seconds=max(60, int(os.environ.get("STATUS_REPORT_SECONDS", "3600"))),
+        status_report_seconds=max(0, int(os.environ.get("STATUS_REPORT_SECONDS", "0"))),
         state_file=root / "state.json",
         log_file=root / "monitor.log",
     )
