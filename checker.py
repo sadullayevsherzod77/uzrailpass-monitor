@@ -172,11 +172,12 @@ class UzRailPassChecker:
     def _query_batch_in_page(
         self, target_date: str, dep_code: str, arv_codes: list[str]
     ) -> dict[str, Any]:
-        """Run CSRF refresh and parallel trains/list fetches inside the browser page."""
+        """Run CSRF refresh and polite sequential trains/list fetches inside the browser page."""
         assert self._driver is not None
         return self._driver.execute_async_script(
             """
             const [targetDate, depCode, arvCodes, done] = arguments;
+            const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
             (async () => {
                 try {
                     const csrfResp = await fetch('/api/v1/csrf-token', {
@@ -191,7 +192,10 @@ class UzRailPassChecker:
                     };
                     if (xsrf) headers['X-XSRF-TOKEN'] = xsrf;
 
-                    const results = await Promise.all(arvCodes.map(async (arvCode) => {
+                    const items = {};
+                    for (let i = 0; i < arvCodes.length; i++) {
+                        const arvCode = arvCodes[i];
+                        if (i > 0) await sleep(400);
                         const resp = await fetch('/api/v3/handbook/trains/list', {
                             method: 'POST',
                             credentials: 'include',
@@ -210,15 +214,15 @@ class UzRailPassChecker:
                         const text = await resp.text();
                         let body = null;
                         try { body = JSON.parse(text); } catch (_) {}
-                        return [arvCode, {
+                        items[arvCode] = {
                             status: resp.status,
                             body,
                             rawSnippet: body ? '' : text.slice(0, 300)
-                        }];
-                    }));
+                        };
+                    }
                     done({
                         csrfStatus: csrfResp.status,
-                        items: Object.fromEntries(results)
+                        items
                     });
                 } catch (err) {
                     done({error: String(err), items: {}});
