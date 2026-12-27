@@ -207,12 +207,25 @@ def run_once(
     station_summaries: list[str] = []
     total_train_entries = 0
 
-    for dest_code, dest_name in config.destinations:
-        trains = checker.fetch_trains(
+    if isinstance(UzRailPassChecker, type) and isinstance(checker, UzRailPassChecker):
+        dest_codes = [code for code, _name in config.destinations]
+        trains_by_code = checker.fetch_trains_batch(
             target_date=target_date,
             dep_code=config.from_station_code,
-            arv_code=dest_code,
+            arv_codes=dest_codes,
         )
+    else:
+        trains_by_code = {
+            dest_code: checker.fetch_trains(
+                target_date=target_date,
+                dep_code=config.from_station_code,
+                arv_code=dest_code,
+            )
+            for dest_code, _dest_name in config.destinations
+        }
+
+    for dest_code, dest_name in config.destinations:
+        trains = trains_by_code.get(dest_code, [])
         total_train_entries += len(trains)
         matches = filter_matching_trains(trains, config.allowed_classes, config.min_seats)
         for train, cars in matches:
@@ -440,7 +453,8 @@ def main() -> int:
                 else:
                     sleep_for = min(60, 10 * consecutive_errors)
             else:
-                sleep_for = config.check_interval_seconds + random.uniform(0, 10)
+                max_jitter = 3 if config.check_interval_seconds <= 30 else 10
+                sleep_for = config.check_interval_seconds + random.uniform(0, max_jitter)
 
             if args.duration_seconds > 0:
                 remaining = args.duration_seconds - (time.monotonic() - started_at)

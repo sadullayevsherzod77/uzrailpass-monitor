@@ -196,6 +196,24 @@ class MonitorResilienceTests(unittest.TestCase):
         self.assertEqual(code, 0)
         tg_mock.assert_not_called()
 
+    def test_batch_checker_queries_multiple_destinations_together(self) -> None:
+        chk = checker_mod.UzRailPassChecker()
+        chk._driver = MagicMock()
+        with patch.object(
+            chk,
+            "_query_batch_in_page",
+            return_value={
+                "csrfStatus": 200,
+                "items": {
+                    "2900790": {"status": 200, "body": {"data": {"directions": {"forward": {"trains": []}}}}},
+                    "2900845": {"status": 200, "body": {"data": {"directions": {"forward": {"trains": []}}}}},
+                },
+            },
+        ) as batch_mock:
+            res = chk.fetch_trains_batch("2026-12-27", "2900000", ["2900790", "2900845"])
+        batch_mock.assert_called_once_with("2026-12-27", "2900000", ["2900790", "2900845"])
+        self.assertEqual(res, {"2900790": [], "2900845": []})
+
 
 if __name__ == "__main__":
     unittest.main()

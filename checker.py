@@ -169,14 +169,14 @@ class UzRailPassChecker:
                 self.reset()
                 time.sleep(3)
 
-    def _query_in_page(
-        self, target_date: str, dep_code: str, arv_code: str
+    def _query_batch_in_page(
+        self, target_date: str, dep_code: str, arv_codes: list[str]
     ) -> dict[str, Any]:
-        """Run CSRF refresh and trains/list fetch inside the loaded browser page."""
+        """Run CSRF refresh and parallel trains/list fetches inside the browser page."""
         assert self._driver is not None
         return self._driver.execute_async_script(
             """
-            const [targetDate, depCode, arvCode, done] = arguments;
+            const [targetDate, depCode, arvCodes, done] = arguments;
             (async () => {
                 try {
                     const csrfResp = await fetch('/api/v1/csrf-token', {
@@ -191,63 +191,86 @@ class UzRailPassChecker:
                     };
                     if (xsrf) headers['X-XSRF-TOKEN'] = xsrf;
 
-                    const resp = await fetch('/api/v3/handbook/trains/list', {
-                        method: 'POST',
-                        credentials: 'include',
-                        headers,
-                        body: JSON.stringify({
-                            directions: {
-                                forward: {
-                                    date: targetDate,
-                                    depStationCode: depCode,
-                                    arvStationCode: arvCode
-                                }
-                            },
-                            routeType: 'INTERCITY'
-                        })
-                    });
-                    const text = await resp.text();
-                    let body = null;
-                    try { body = JSON.parse(text); } catch (_) {}
+                    const results = await Promise.all(arvCodes.map(async (arvCode) => {
+                        const resp = await fetch('/api/v3/handbook/trains/list', {
+                            method: 'POST',
+                            credentials: 'include',
+                            headers,
+                            body: JSON.stringify({
+                                directions: {
+                                    forward: {
+                                        date: targetDate,
+                                        depStationCode: depCode,
+                                        arvStationCode: arvCode
+                                    }
+                                },
+                                routeType: 'INTERCITY'
+                            })
+                        });
+                        const text = await resp.text();
+                        let body = null;
+                        try { body = JSON.parse(text); } catch (_) {}
+                        return [arvCode, {
+                            status: resp.status,
+                            body,
+                            rawSnippet: body ? '' : text.slice(0, 300)
+                        }];
+                    }));
                     done({
                         csrfStatus: csrfResp.status,
-                        status: resp.status,
-                        body,
-                        rawSnippet: body ? '' : text.slice(0, 300)
+                        items: Object.fromEntries(results)
                     });
                 } catch (err) {
-                    done({status: 0, error: String(err)});
+                    done({error: String(err), items: {}});
                 }
             })();
             """,
             target_date,
             dep_code,
-            arv_code,
+            arv_codes,
         )
+
+    def fetch_trains_batch(
+        self, target_date: str, dep_code: str, arv_codes: list[str]
+    ) -> dict[str, list[TrainSummary]]:
+        """Fetch train availability for multiple destination codes in parallel."""
+        if self._driver is None:
+            self._ensure_page_loaded()
+
+        res = self._query_batch_in_page(target_date, dep_code, arv_codes)
+        items = res.get("items") or {}
+        needs_refresh = res.get("error") or len(items) != len(arv_codes) or any(
+            item.get("status") != 200 or not item.get("body")
+            for item in items.values()
+        )
+        if needs_refresh:
+            logger.info("Refreshing browser page before retrying batch...")
+            self._ensure_page_loaded()
+            res = self._query_batch_in_page(target_date, dep_code, arv_codes)
+            items = res.get("items") or {}
+
+        if res.get("error"):
+            raise RuntimeError(f"Batch fetch error: {res.get('error')}")
+
+        parsed: dict[str, list[TrainSummary]] = {}
+        for code in arv_codes:
+            item = items.get(code) or {}
+            status = item.get("status")
+            if status in (401, 403, 429):
+                raise CheckBlockedError(f"API returned HTTP {status}: {item.get('rawSnippet')}")
+            if status != 200 or not item.get("body"):
+                raise RuntimeError(f"Unexpected response status={status} for {code}: {item}")
+            body = item["body"]
+            if body.get("error"):
+                raise RuntimeError(f"API error payload for {code}: {body.get('error')}")
+            parsed[code] = _parse_trains(body)
+        return parsed
 
     def fetch_trains(
         self, target_date: str, dep_code: str, arv_code: str
     ) -> list[TrainSummary]:
-        """Fetch train availability for the target date, recovering session if stale."""
-        if self._driver is None:
-            self._ensure_page_loaded()
-
-        res = self._query_in_page(target_date, dep_code, arv_code)
-        if res.get("status") != 200 or not res.get("body"):
-            logger.info("Refreshing browser page (status=%s)...", res.get("status"))
-            self._ensure_page_loaded()
-            res = self._query_in_page(target_date, dep_code, arv_code)
-
-        status = res.get("status")
-        if status in (401, 403, 429):
-            raise CheckBlockedError(f"API returned HTTP {status}: {res.get('rawSnippet')}")
-        if status != 200 or not res.get("body"):
-            raise RuntimeError(f"Unexpected response status={status}: {res}")
-
-        body = res["body"]
-        if body.get("error"):
-            raise RuntimeError(f"API error payload: {body.get('error')}")
-        return _parse_trains(body)
+        """Fetch train availability for one destination date, recovering session if stale."""
+        return self.fetch_trains_batch(target_date, dep_code, [arv_code])[arv_code]
 
     def reset(self) -> None:
         """Close and clear the underlying browser instance."""
